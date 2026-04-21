@@ -4,10 +4,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 from typing import Tuple, Optional
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import gc
 
 from .config import Config
 from .model import get_model, load_checkpoint
+from .utils import validate_and_get_device, cleanup_memory, cleanup_cuda_cache
 from .color_space import (
     denormalize_L, denormalize_ab, combine_l_ab_to_lab,
     lab_to_rgb, create_gray_image_from_lab, resize_image
@@ -23,26 +27,39 @@ class Colorizer:
         image_size: int = Config.IMAGE_SIZE
     ):
         self.image_size = image_size
-        
-        if device is None:
-            self.device = torch.device(
-                Config.DEVICE if torch.cuda.is_available() else 'cpu'
-            )
-        else:
-            self.device = device
+        self.device = validate_and_get_device(device)
         
         print(f"使用设备: {self.device}")
         
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        
         print(f"加载模型: {model_type}")
-        self.model = get_model(model_type=model_type, device=self.device)
+        try:
+            self.model = get_model(model_type=model_type, device=self.device)
+        except Exception as e:
+            raise RuntimeError(f"创建模型失败: {str(e)}")
         
         print(f"加载权重: {model_path}")
-        self.model, self.checkpoint = load_checkpoint(
-            self.model, model_path, self.device
-        )
+        try:
+            self.model, self.checkpoint = load_checkpoint(
+                self.model, model_path, self.device
+            )
+        except Exception as e:
+            raise RuntimeError(f"加载模型权重失败: {str(e)}")
         
         self.model.eval()
         print(f"模型加载完成，Epoch: {self.checkpoint.get('epoch', '未知')}")
+    
+    def _cleanup_tensor(self, *tensors):
+        for tensor in tensors:
+            if tensor is not None:
+                if isinstance(tensor, torch.Tensor):
+                    if tensor.is_cuda:
+                        del tensor
+        if self.device.type == 'cuda':
+            torch.cuda.empty_cache()
+        gc.collect()
     
     def _preprocess(self, image_path: str) -> Tuple[torch.Tensor, Tuple[int, int], np.ndarray]:
         img_bgr = cv2.imread(image_path)
@@ -91,41 +108,71 @@ class Colorizer:
         return rgb_image
     
     def colorize(self, image_path: str, return_original: bool = False):
-        L_tensor, original_size, original_rgb = self._preprocess(image_path)
+        L_tensor = None
+        ab_pred = None
+        original_rgb = None
+        original_size = None
+        colorized_rgb = None
         
-        with torch.no_grad():
-            ab_pred = self.model(L_tensor)
+        try:
+            L_tensor, original_size, original_rgb = self._preprocess(image_path)
+            
+            with torch.no_grad():
+                ab_pred = self.model(L_tensor)
+            
+            colorized_rgb = self._postprocess(L_tensor, ab_pred, original_size)
+            
+            if return_original:
+                result = (colorized_rgb, original_rgb)
+            else:
+                result = colorized_rgb
+            
+            return result
+            
+        except Exception as e:
+            raise RuntimeError(f"图像上色失败: {str(e)}")
         
-        colorized_rgb = self._postprocess(L_tensor, ab_pred, original_size)
-        
-        if return_original:
-            return colorized_rgb, original_rgb
-        return colorized_rgb
+        finally:
+            self._cleanup_tensor(L_tensor, ab_pred)
+            del L_tensor, ab_pred
+            gc.collect()
     
     def colorize_from_array(self, rgb_array: np.ndarray):
+        L_tensor = None
+        ab_pred = None
+        colorized_rgb = None
         original_size = rgb_array.shape[:2]
         
-        img_rgb_resized = cv2.resize(
-            rgb_array, (self.image_size, self.image_size),
-            interpolation=cv2.INTER_AREA
-        )
+        try:
+            img_rgb_resized = cv2.resize(
+                rgb_array, (self.image_size, self.image_size),
+                interpolation=cv2.INTER_AREA
+            )
+            
+            img_lab = cv2.cvtColor(img_rgb_resized, cv2.COLOR_RGB2LAB)
+            img_lab = img_lab.astype(np.float32)
+            
+            L = img_lab[:, :, 0]
+            L_normalized = L / 100.0
+            
+            L_tensor = torch.from_numpy(L_normalized).float()
+            L_tensor = L_tensor.unsqueeze(0).unsqueeze(0)
+            L_tensor = L_tensor.to(self.device)
+            
+            with torch.no_grad():
+                ab_pred = self.model(L_tensor)
+            
+            colorized_rgb = self._postprocess(L_tensor, ab_pred, original_size)
+            
+            return colorized_rgb
+            
+        except Exception as e:
+            raise RuntimeError(f"数组上色失败: {str(e)}")
         
-        img_lab = cv2.cvtColor(img_rgb_resized, cv2.COLOR_RGB2LAB)
-        img_lab = img_lab.astype(np.float32)
-        
-        L = img_lab[:, :, 0]
-        L_normalized = L / 100.0
-        
-        L_tensor = torch.from_numpy(L_normalized).float()
-        L_tensor = L_tensor.unsqueeze(0).unsqueeze(0)
-        L_tensor = L_tensor.to(self.device)
-        
-        with torch.no_grad():
-            ab_pred = self.model(L_tensor)
-        
-        colorized_rgb = self._postprocess(L_tensor, ab_pred, original_size)
-        
-        return colorized_rgb
+        finally:
+            self._cleanup_tensor(L_tensor, ab_pred)
+            del L_tensor, ab_pred
+            gc.collect()
     
     def save_result(self, colorized_image: np.ndarray, save_path: str):
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
@@ -188,41 +235,63 @@ def colorize_single_image(
     show_comparison: bool = True,
     device: Optional[torch.device] = None
 ):
-    colorizer = Colorizer(
-        model_path=model_path,
-        model_type=model_type,
-        device=device
-    )
+    colorizer = None
+    colorized_rgb = None
+    original_rgb = None
+    original_gray = None
     
-    print(f"\n处理图像: {image_path}")
-    colorized_rgb, original_rgb = colorizer.colorize(image_path, return_original=True)
-    
-    original_lab = cv2.cvtColor(original_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
-    original_gray = create_gray_image_from_lab(original_lab)
-    
-    if save_path:
-        colorizer.save_result(colorized_rgb, save_path)
+    try:
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"输入图像不存在: {image_path}")
         
-        comparison_path = os.path.join(
-            os.path.dirname(save_path),
-            'comparison_' + os.path.basename(save_path)
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        
+        colorizer = Colorizer(
+            model_path=model_path,
+            model_type=model_type,
+            device=device
         )
-        create_comparison_plot(
-            original_gray=original_gray,
-            colorized=colorized_rgb,
-            original_color=original_rgb,
-            save_path=comparison_path,
-            show=show_comparison
-        )
-    elif show_comparison:
-        create_comparison_plot(
-            original_gray=original_gray,
-            colorized=colorized_rgb,
-            original_color=original_rgb,
-            show=True
-        )
+        
+        print(f"\n处理图像: {image_path}")
+        colorized_rgb, original_rgb = colorizer.colorize(image_path, return_original=True)
+        
+        original_lab = cv2.cvtColor(original_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+        original_gray = create_gray_image_from_lab(original_lab)
+        
+        if save_path:
+            colorizer.save_result(colorized_rgb, save_path)
+            
+            comparison_path = os.path.join(
+                os.path.dirname(save_path),
+                'comparison_' + os.path.basename(save_path)
+            )
+            create_comparison_plot(
+                original_gray=original_gray,
+                colorized=colorized_rgb,
+                original_color=original_rgb,
+                save_path=comparison_path,
+                show=show_comparison
+            )
+        elif show_comparison:
+            create_comparison_plot(
+                original_gray=original_gray,
+                colorized=colorized_rgb,
+                original_color=original_rgb,
+                show=True
+            )
+        
+        return colorized_rgb, original_rgb, original_gray
+        
+    except Exception as e:
+        print(f"单张图像推理失败: {str(e)}")
+        raise RuntimeError(f"推理失败: {str(e)}")
     
-    return colorized_rgb, original_rgb, original_gray
+    finally:
+        if colorizer is not None and colorizer.device.type == 'cuda':
+            torch.cuda.empty_cache()
+        del colorizer, colorized_rgb, original_rgb, original_gray
+        gc.collect()
 
 
 def colorize_directory(
@@ -230,49 +299,92 @@ def colorize_directory(
     output_dir: str,
     model_path: str,
     model_type: str = 'unet',
-    device: Optional[torch.device] = None
+    device: Optional[torch.device] = None,
+    cleanup_interval: int = 10
 ):
-    os.makedirs(output_dir, exist_ok=True)
+    colorizer = None
+    success_count = 0
+    fail_count = 0
     
-    colorizer = Colorizer(
-        model_path=model_path,
-        model_type=model_type,
-        device=device
-    )
-    
-    valid_extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff')
-    image_files = [
-        f for f in os.listdir(input_dir)
-        if f.lower().endswith(valid_extensions)
-    ]
-    
-    print(f"找到 {len(image_files)} 张图像待处理\n")
-    
-    for idx, filename in enumerate(image_files, 1):
-        input_path = os.path.join(input_dir, filename)
-        output_path = os.path.join(output_dir, f'colorized_{filename}')
-        comparison_path = os.path.join(output_dir, f'comparison_{filename}')
+    try:
+        if not os.path.exists(input_dir):
+            raise FileNotFoundError(f"输入目录不存在: {input_dir}")
         
-        print(f"[{idx}/{len(image_files)}] 处理: {filename}")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"模型文件不存在: {model_path}")
         
-        try:
-            colorized_rgb, original_rgb = colorizer.colorize(input_path, return_original=True)
+        os.makedirs(output_dir, exist_ok=True)
+        
+        colorizer = Colorizer(
+            model_path=model_path,
+            model_type=model_type,
+            device=device
+        )
+        
+        valid_extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff')
+        image_files = [
+            f for f in os.listdir(input_dir)
+            if f.lower().endswith(valid_extensions)
+        ]
+        
+        if len(image_files) == 0:
+            print(f"警告: 目录 {input_dir} 中未找到有效图像文件")
+            return
+        
+        print(f"找到 {len(image_files)} 张图像待处理\n")
+        
+        for idx, filename in enumerate(image_files, 1):
+            input_path = os.path.join(input_dir, filename)
+            output_path = os.path.join(output_dir, f'colorized_{filename}')
+            comparison_path = os.path.join(output_dir, f'comparison_{filename}')
             
-            original_lab = cv2.cvtColor(original_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
-            original_gray = create_gray_image_from_lab(original_lab)
+            print(f"[{idx}/{len(image_files)}] 处理: {filename}")
             
-            colorizer.save_result(colorized_rgb, output_path)
+            colorized_rgb = None
+            original_rgb = None
+            original_gray = None
             
-            create_comparison_plot(
-                original_gray=original_gray,
-                colorized=colorized_rgb,
-                original_color=original_rgb,
-                save_path=comparison_path,
-                show=False
-            )
+            try:
+                colorized_rgb, original_rgb = colorizer.colorize(input_path, return_original=True)
+                
+                original_lab = cv2.cvtColor(original_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+                original_gray = create_gray_image_from_lab(original_lab)
+                
+                colorizer.save_result(colorized_rgb, output_path)
+                
+                create_comparison_plot(
+                    original_gray=original_gray,
+                    colorized=colorized_rgb,
+                    original_color=original_rgb,
+                    save_path=comparison_path,
+                    show=False
+                )
+                
+                success_count += 1
+                
+            except Exception as e:
+                print(f"处理失败: {filename} - {str(e)}")
+                fail_count += 1
+                continue
             
-        except Exception as e:
-            print(f"处理失败: {filename} - {str(e)}")
-            continue
+            finally:
+                del colorized_rgb, original_rgb, original_gray
+                
+                if idx % cleanup_interval == 0:
+                    gc.collect()
+                    if colorizer.device.type == 'cuda':
+                        torch.cuda.empty_cache()
+        
+        print(f"\n处理完成！成功: {success_count}, 失败: {fail_count}")
+        print(f"结果保存在: {output_dir}")
+        
+    except Exception as e:
+        print(f"批量处理出错: {str(e)}")
+        raise RuntimeError(f"批量推理失败: {str(e)}")
     
-    print(f"\n处理完成！结果保存在: {output_dir}")
+    finally:
+        gc.collect()
+        if colorizer is not None and colorizer.device.type == 'cuda':
+            torch.cuda.empty_cache()
+        del colorizer
+        gc.collect()

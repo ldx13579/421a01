@@ -1,10 +1,12 @@
 import argparse
 import os
 import torch
+import gc
 
 from src.config import Config
 from src.train import train_model, resume_training
 from src.inference import colorize_single_image, colorize_directory
+from src.utils import validate_and_get_device, cleanup_memory, cleanup_cuda_cache
 
 
 def parse_args():
@@ -141,10 +143,7 @@ def parse_args():
 def main():
     args = parse_args()
     
-    if args.device:
-        device = torch.device(args.device)
-    else:
-        device = torch.device(Config.DEVICE if torch.cuda.is_available() else 'cpu')
+    device = validate_and_get_device(args.device)
     
     print("=" * 60)
     print("基于深度学习的图像上色算法")
@@ -255,5 +254,19 @@ def main():
     print("=" * 60)
 
 
+def safe_main():
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n\n用户中断操作")
+    except Exception as e:
+        print(f"\n程序出错: {str(e)}")
+        raise
+    finally:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 if __name__ == '__main__':
-    main()
+    safe_main()

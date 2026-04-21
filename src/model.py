@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .config import Config
+from .utils import validate_and_get_device
 
 
 class DoubleConv(nn.Module):
@@ -157,8 +158,7 @@ class SimpleColorizationCNN(nn.Module):
 
 
 def get_model(model_type='unet', device=None):
-    if device is None:
-        device = torch.device(Config.DEVICE if torch.cuda.is_available() else 'cpu')
+    device = validate_and_get_device(device)
     
     if model_type.lower() == 'unet':
         model = UNetColorization(n_channels=1, n_classes=2)
@@ -172,11 +172,13 @@ def get_model(model_type='unet', device=None):
 
 
 def load_checkpoint(model, checkpoint_path, device=None):
-    if device is None:
-        device = torch.device(Config.DEVICE if torch.cuda.is_available() else 'cpu')
+    device = validate_and_get_device(device)
     
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    model.load_state_dict(checkpoint['model_state_dict'])
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location=device)
+        model.load_state_dict(checkpoint['model_state_dict'])
+    except Exception as e:
+        raise RuntimeError(f"加载检查点失败: {str(e)}")
     
     return model, checkpoint
 

@@ -7,6 +7,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from src.config import Config
+from src.utils import validate_and_get_device, get_device_info
 from src.color_space import (
     rgb_to_lab, lab_to_rgb,
     normalize_L, normalize_ab,
@@ -192,12 +193,49 @@ def test_data_loader():
     return True
 
 
+def test_utils():
+    print("\n" + "=" * 50)
+    print("测试工具模块 (utils)")
+    print("=" * 50)
+    
+    print("\n测试设备验证:")
+    device_auto = validate_and_get_device(None)
+    print(f"自动选择设备: {device_auto}")
+    
+    device_cpu = validate_and_get_device('cpu')
+    print(f"指定 CPU: {device_cpu}")
+    assert device_cpu.type == 'cpu', "CPU 设备验证失败"
+    
+    if torch.cuda.is_available():
+        device_cuda = validate_and_get_device('cuda')
+        print(f"指定 CUDA: {device_cuda}")
+        assert device_cuda.type == 'cuda', "CUDA 设备验证失败"
+    else:
+        print("测试 CUDA 不可用回退:")
+        device_cuda_fallback = validate_and_get_device('cuda')
+        print(f"指定 CUDA 但不可用时回退到: {device_cuda_fallback}")
+        assert device_cuda_fallback.type == 'cpu', "CUDA 回退失败"
+    
+    print("\n测试无效设备回退:")
+    device_invalid = validate_and_get_device('invalid_device')
+    print(f"无效设备回退到: {device_invalid}")
+    
+    print("\n测试设备信息获取:")
+    info = get_device_info(device_cpu)
+    print(f"CPU 设备信息: 类型={info['type']}, CUDA可用={info['cuda_available']}")
+    
+    print("工具模块测试: 通过 [OK]")
+    return True
+
+
 def run_all_tests():
     print("=" * 60)
     print("开始运行所有模块测试")
     print("=" * 60)
     
     results = {}
+    
+    results['utils'] = test_utils()
     
     results['color_space'] = test_color_space()
     
