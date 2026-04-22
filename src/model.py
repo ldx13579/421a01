@@ -183,13 +183,21 @@ def load_checkpoint(model, checkpoint_path, device=None):
     return model, checkpoint
 
 
-def save_checkpoint(model, optimizer, epoch, loss, filepath):
-    torch.save({
+def save_checkpoint(model, optimizer, epoch, loss, filepath, scheduler=None, extra_info=None):
+    checkpoint = {
         'epoch': epoch,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'loss': loss,
-    }, filepath)
+    }
+    
+    if scheduler is not None:
+        checkpoint['scheduler_state_dict'] = scheduler.state_dict()
+    
+    if extra_info is not None:
+        checkpoint['extra_info'] = extra_info
+    
+    torch.save(checkpoint, filepath)
 
 
 def count_parameters(model):
